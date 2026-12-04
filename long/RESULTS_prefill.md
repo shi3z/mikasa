@@ -75,3 +75,21 @@ Baseline nsys (512 tokens, `logs/nsys_baseline_top.txt`): NVFP4 expert GEMV 39%,
 - ncu could not be used (no counter permission), so the efficiency analysis rests on nsys and ablation timings.
 - The head runs only for the last token(s); `--pf-all` computes it for all tokens through the old GEMV (validation only, slow).
 - Timings are single runs (minimum of 3 for depth numbers); the second GPU user (my helper agent) was finished before any timing in this file.
+
+## Prefill speed update (single RTX 3090, harness engine)
+Changes: chunk size PCH 128 -> 256 (expert weights read once per 256 tokens); post-MoE, residual and pair short convs
+batched over the chunk and computed token-parallel (the conv state holds the last three inputs, so each token's output
+is independent); IMMA (int8 tensor core) projections for chunks of 4 or more tokens, with split-K over 6 K ranges and a
+fixed-order reduction. `MIKASA_EXACT=1` keeps the decode-identical GEMV path.
+
+| | before | after |
+|---|---:|---:|
+| 4K prefill, ms/token | 1.32 | 0.73 |
+| 544-token prompt | 0.74 s | 0.39 s |
+| GPU memory at 4K | 20.8 GB | 21.4 GB |
+
+Exact mode: last-token logits bitwise equal for chunk widths 1, 8, 256. The exact reference depends on PCH (the chunk
+path's reduction layout), so exact outputs differ between PCH 128 and 256 builds; within one build the speculative
+output matches plain decoding. Approximate (default) IMMA vs exact logits: max |d| 0.06 on the test prompt, argmax equal.
+Remaining 4K prefill cost (before the conv change): Q8 expert layers ~16%, IMMA projections ~18%, attention ~9%,
+control gemv/gf kernels ~16%, expert gate/up/down ~12%.

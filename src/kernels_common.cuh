@@ -129,6 +129,377 @@ __global__ void gemv_q8_rows(const int8_t * __restrict__ qs, const __half * __re
     }
 }
 
+// Q8_0 GEMV with int8 dot products (dp4a). The input block is quantized to int8 in registers
+// (scale amax/127), so every weight is used as its packed int8 word: no per-element conversion.
+// Same row/lane decomposition as gemv_q8_rows: a warp owns R rows and walks the K blocks by lane.
+template <int R>
+__global__ void __launch_bounds__(128) gemv_q8dp_rows(const int8_t * __restrict__ qs, const __half * __restrict__ sc,
+                                                      const float * __restrict__ x, float * __restrict__ y, int K, int N) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    const int row0 = warp * R;
+    if (row0 >= N) return;
+    const int nb = K / 32;
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int b = lane; b < nb; b += 32) {
+        float4 xv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) xv[i] = __ldg(x4 + b * 8 + i);
+        // quantize the 32 input values of block b: q = round(v * 127 / amax)
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(xv[i].x), fabsf(xv[i].y)), fmaxf(fabsf(xv[i].z), fabsf(xv[i].w))));
+        const float dx = amax * (1.0f / 127.0f);
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        int xp[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int q0 = __float2int_rn(xv[i].x * inv), q1 = __float2int_rn(xv[i].y * inv);
+            const int q2 = __float2int_rn(xv[i].z * inv), q3 = __float2int_rn(xv[i].w * inv);
+            xp[i] = (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if (row < N) {
+                const uint4 * q = reinterpret_cast<const uint4 *>(qs + (size_t) row * K);
+                const float d = __half2float(sc[(size_t) row * nb + b]) * dx;
+                const uint4 a0 = __ldg(q + b * 2), a1 = __ldg(q + b * 2 + 1);
+                int t = 0;
+                t = __dp4a((int) a0.x, xp[0], t); t = __dp4a((int) a0.y, xp[1], t);
+                t = __dp4a((int) a0.z, xp[2], t); t = __dp4a((int) a0.w, xp[3], t);
+                t = __dp4a((int) a1.x, xp[4], t); t = __dp4a((int) a1.y, xp[5], t);
+                t = __dp4a((int) a1.z, xp[6], t); t = __dp4a((int) a1.w, xp[7], t);
+                acc[r] += d * (float) t;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float a = acc[r];
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+        if (lane == 0 && row0 + r < N) y[row0 + r] = a;
+    }
+}
+
+// Q8_0 GEMV, int8 dot products, all weight loads of a warp issued before any use (memory-level parallelism).
+// The input vector is quantized once per block into shared memory (layout [word][block], so lanes read
+// consecutive banks). Needs nb = K/32 <= 128 and K % 32 == 0. NBL = ceil(nb / 32) blocks per lane.
+template <int R, int NBL>
+__global__ void __launch_bounds__(128) gemv_q8mlp_rows(const int8_t * __restrict__ qs, const __half * __restrict__ sc,
+                                                       const float * __restrict__ x, float * __restrict__ y, int K, int N) {
+    __shared__ int xp[8 * 128];        // [j][b]: packed int8 words of block b, word j
+    __shared__ float xs[128];          // per-block scale amax/127
+    const int nb = K / 32;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    const int row0 = warp * R;
+    // weight loads do not depend on x: issue them before the quantization prologue and its barrier
+    uint4 wq[R][NBL][2];
+    __half ws[R][NBL];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        const bool ok = row < N;
+        const uint4 * q = reinterpret_cast<const uint4 *>(qs + (size_t) (ok ? row : 0) * K);
+        const __half * srow = sc + (size_t) (ok ? row : 0) * nb;
+#pragma unroll
+        for (int i = 0; i < NBL; ++i) {
+            const int b = lane + 32 * i;
+            const int bb = (ok && b < nb) ? b : 0;
+            wq[r][i][0] = __ldg(q + bb * 2);
+            wq[r][i][1] = __ldg(q + bb * 2 + 1);
+            ws[r][i] = srow[bb];
+        }
+    }
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        const float4 * xb = reinterpret_cast<const float4 *>(x + b * 32);
+        float4 v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = __ldg(xb + i);
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        xs[b] = amax * (1.0f / 127.0f);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int q0 = __float2int_rn(v[i].x * inv), q1 = __float2int_rn(v[i].y * inv);
+            const int q2 = __float2int_rn(v[i].z * inv), q3 = __float2int_rn(v[i].w * inv);
+            xp[i * 128 + b] = (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
+        }
+    }
+    __syncthreads();
+    if (row0 >= N) return;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float a = 0.0f;
+#pragma unroll
+        for (int i = 0; i < NBL; ++i) {
+            const int b = lane + 32 * i;
+            if (b < nb) {
+                const uint4 a0 = wq[r][i][0], a1 = wq[r][i][1];
+                int t = 0;
+                t = __dp4a((int) a0.x, xp[0 * 128 + b], t); t = __dp4a((int) a0.y, xp[1 * 128 + b], t);
+                t = __dp4a((int) a0.z, xp[2 * 128 + b], t); t = __dp4a((int) a0.w, xp[3 * 128 + b], t);
+                t = __dp4a((int) a1.x, xp[4 * 128 + b], t); t = __dp4a((int) a1.y, xp[5 * 128 + b], t);
+                t = __dp4a((int) a1.z, xp[6 * 128 + b], t); t = __dp4a((int) a1.w, xp[7 * 128 + b], t);
+                a += __half2float(ws[r][i]) * xs[b] * (float) t;
+            }
+        }
+        acc[r] = a;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float a = acc[r];
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+        if (lane == 0 && row0 + r < N) y[row0 + r] = a;
+    }
+}
+
+// Several Q8_0 GEMVs with the same K in one launch (a QKV-style group). Warps are numbered over all
+// matrices; each matrix has its own input vector, so the input is quantized per block in the prologue.
+struct Q8Job {
+    const int8_t * qs; const __half * sc; const float * x; float * y; int N;
+    const int * qx = nullptr;     // pre-quantized limbs of the job's input (token 0): [16][nb] per token (grouped path)
+    const float * qsx = nullptr;  // pre-quantized scales: [2][nb] per token
+};
+struct Q8Group { Q8Job j[3]; int nj; int warps_end[3]; };
+
+#ifndef GQ_MINB
+#define GQ_MINB 1
+#endif
+#ifndef GQ_R
+#define GQ_R 2
+#endif
+template <int R, int NBL, int MINB>
+__global__ void __launch_bounds__(128, MINB) gemv_q8group(Q8Group G, int K) {
+    // two int8 limbs of the input: x = s1*h + s2*l, h,l in [-127,127]; both used with dp4a
+    __shared__ int xh[8 * 128], xl[8 * 128];
+    __shared__ float sh[128], sl[128];
+    const int nb = K / 32;
+    const int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    int ji = 0;
+    while (ji < G.nj - 1 && gw >= G.warps_end[ji]) ++ji;
+    const Q8Job J = G.j[ji];
+    const int first_warp = ji == 0 ? 0 : G.warps_end[ji - 1];
+    const int row0 = (gw - first_warp) * R;
+    const bool active = row0 < J.N;
+    uint4 wq[R][NBL][2];
+    __half ws[R][NBL];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        const bool ok = active && row < J.N;
+        const uint4 * q = reinterpret_cast<const uint4 *>(J.qs + (size_t) (ok ? row : 0) * K);
+        const __half * srow = J.sc + (size_t) (ok ? row : 0) * nb;
+#pragma unroll
+        for (int i = 0; i < NBL; ++i) {
+            const int b = lane + 32 * i;
+            const int bb = (ok && b < nb) ? b : 0;
+            wq[r][i][0] = __ldg(q + bb * 2);
+            wq[r][i][1] = __ldg(q + bb * 2 + 1);
+            ws[r][i] = srow[bb];
+        }
+    }
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        const float4 * xb = reinterpret_cast<const float4 *>(J.x + b * 32);
+        float4 v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = __ldg(xb + i);
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const float s1 = amax * (1.0f / 127.0f);
+        // residual after the high limb, quantized with its own scale
+        float rmax = 0.0f;
+        int hq[32];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float vv[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int q = __float2int_rn(vv[k] * inv);
+                hq[i * 4 + k] = q;
+                rmax = fmaxf(rmax, fabsf(vv[k] - (float) q * s1));
+            }
+        }
+        const float inv2 = rmax > 0.0f ? 127.0f / rmax : 0.0f;
+        sh[b] = s1;
+        sl[b] = rmax * (1.0f / 127.0f);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float vv[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+            int ph = 0, pl = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int q = hq[i * 4 + k];
+                const int ql = __float2int_rn((vv[k] - (float) q * s1) * inv2);
+                ph |= (q & 0xff) << (8 * k);
+                pl |= (ql & 0xff) << (8 * k);
+            }
+            xh[i * 128 + b] = ph;
+            xl[i * 128 + b] = pl;
+        }
+    }
+    __syncthreads();
+    if (!active) return;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float a = 0.0f;
+#pragma unroll
+        for (int i = 0; i < NBL; ++i) {
+            const int b = lane + 32 * i;
+            if (b < nb) {
+                const uint4 a0 = wq[r][i][0], a1 = wq[r][i][1];
+                const int w[8] = {(int) a0.x, (int) a0.y, (int) a0.z, (int) a0.w,
+                                  (int) a1.x, (int) a1.y, (int) a1.z, (int) a1.w};
+                int th = 0, tl = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    th = __dp4a(w[j], xh[j * 128 + b], th);
+                    tl = __dp4a(w[j], xl[j * 128 + b], tl);
+                }
+                a += __half2float(ws[r][i]) * ((float) th * sh[b] + (float) tl * sl[b]);
+            }
+        }
+        acc[r] = a;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float a = acc[r];
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+        if (lane == 0 && row0 + r < J.N) J.y[row0 + r] = a;
+    }
+}
+
+// Batched GEMV for a few tokens (M <= 8): each warp reads its weight rows once and computes the dot products of all M
+// tokens. Per token the arithmetic is exactly that of gemv_q8group (same in-kernel quantization of the token's input,
+// same dp4a order), so a token's result does not depend on M.
+template <int R, int NBL>
+__global__ void __launch_bounds__(128) gemv_q8_tokens(const int8_t * __restrict__ qs, const __half * __restrict__ sc,
+                                                      const float * __restrict__ X, float * __restrict__ Y, int K, int N, int M) {
+    __shared__ int xh[8 * 128], xl[8 * 128];
+    __shared__ float sh[128], sl[128];
+    const int nb = K / 32;
+    const int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    const int row0 = gw * R;
+    const bool active = row0 < N;
+    uint4 wq[R][NBL][2];
+    __half ws[R][NBL];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        const bool ok = active && row < N;
+        const uint4 * q = reinterpret_cast<const uint4 *>(qs + (size_t) (ok ? row : 0) * K);
+        const __half * srow = sc + (size_t) (ok ? row : 0) * nb;
+#pragma unroll
+        for (int i = 0; i < NBL; ++i) {
+            const int b = lane + 32 * i;
+            const int bb = (ok && b < nb) ? b : 0;
+            wq[r][i][0] = __ldg(q + bb * 2);
+            wq[r][i][1] = __ldg(q + bb * 2 + 1);
+            ws[r][i] = srow[bb];
+        }
+    }
+    for (int tk = 0; tk < M; ++tk) {
+        const float * x_t = X + (size_t) tk * K;
+        __syncthreads();
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        const float4 * xb = reinterpret_cast<const float4 *>(x_t + b * 32);
+        float4 v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = __ldg(xb + i);
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const float s1 = amax * (1.0f / 127.0f);
+        // residual after the high limb, quantized with its own scale
+        float rmax = 0.0f;
+        int hq[32];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float vv[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int q = __float2int_rn(vv[k] * inv);
+                hq[i * 4 + k] = q;
+                rmax = fmaxf(rmax, fabsf(vv[k] - (float) q * s1));
+            }
+        }
+        const float inv2 = rmax > 0.0f ? 127.0f / rmax : 0.0f;
+        sh[b] = s1;
+        sl[b] = rmax * (1.0f / 127.0f);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float vv[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+            int ph = 0, pl = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int q = hq[i * 4 + k];
+                const int ql = __float2int_rn((vv[k] - (float) q * s1) * inv2);
+                ph |= (q & 0xff) << (8 * k);
+                pl |= (ql & 0xff) << (8 * k);
+            }
+            xh[i * 128 + b] = ph;
+            xl[i * 128 + b] = pl;
+        }
+    }
+        __syncthreads();
+        if (!active) continue;
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float a = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NBL; ++i) {
+                const int b = lane + 32 * i;
+                if (b < nb) {
+                    const uint4 a0 = wq[r][i][0], a1 = wq[r][i][1];
+                    const int w[8] = {(int) a0.x, (int) a0.y, (int) a0.z, (int) a0.w,
+                                      (int) a1.x, (int) a1.y, (int) a1.z, (int) a1.w};
+                    int th = 0, tl = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        th = __dp4a(w[j], xh[j * 128 + b], th);
+                        tl = __dp4a(w[j], xl[j * 128 + b], tl);
+                    }
+                    a += __half2float(ws[r][i]) * ((float) th * sh[b] + (float) tl * sl[b]);
+                }
+            }
+            acc[r] = a;
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float a = acc[r];
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+            if (lane == 0 && row0 + r < N) Y[(size_t) tk * N + row0 + r] = a;
+        }
+    }
+}
+
+// Launch a group of GEMVs (same K, rows per warp R=2, 4 warps per block).
+inline void launch_gemv_q8_group(const Q8Job * jobs, int nj, int K, cudaStream_t s) {
+    Q8Group G{};
+    G.nj = nj;
+    int total = 0;
+    for (int i = 0; i < nj; ++i) {
+        G.j[i] = jobs[i];
+        total += (jobs[i].N + GQ_R - 1) / GQ_R;
+        G.warps_end[i] = total;
+    }
+    gemv_q8group<GQ_R, 3, GQ_MINB><<<(total + 3) / 4, 128, 0, s>>>(G, K);
+}
+
 // Q8_0 GEMV, four warps per row, warps split the K blocks; partials reduced in shared memory (small N).
 __global__ void gemv_q8_split4(const int8_t * __restrict__ qs, const __half * __restrict__ sc, const float * __restrict__ x,
                                float * __restrict__ y, int K, int N) {
@@ -169,6 +540,15 @@ __global__ void gemv_q8_split4(const int8_t * __restrict__ qs, const __half * __
 // Dispatch by shape (measured best per shape on RTX 3090, see q8_bench).
 inline void launch_gemv_q8(const int8_t * qs, const __half * sc, const float * x, float * y, int K, int N,
                            cudaStream_t s) {
+#ifdef MIKASA_Q8_DP4A
+    if (K == 2304 && N == 384) {                        // wrel: keep the split kernel (small)
+        gemv_q8_split4<<<(N + 1) / 2, 256, 0, s>>>(qs, sc, x, y, K, N);
+    } else {                                            // all other shapes: 2-limb dp4a group kernel
+        Q8Job job{qs, sc, x, y, N};
+        launch_gemv_q8_group(&job, 1, K, s);
+    }
+    return;
+#endif
     if (K == 2304 && N == 384) {                        // wrel: 4 warps per row
         gemv_q8_split4<<<(N + 1) / 2, 256, 0, s>>>(qs, sc, x, y, K, N);
     } else if (K == 2304 && N == 3072) {                // wq, wgate
@@ -236,6 +616,20 @@ __global__ void gemv_f32_row9(const float * __restrict__ W, const float * __rest
     for (int j = 0; j < RMS_NV; ++j) { const int i = threadIdx.x + 256 * j; if (i < K) acc += w[j] * x[i]; }
     const float t = block_sum(acc, red);
     if (threadIdx.x == 0) y[row] = t;
+}
+__global__ void gemv_f32_row9_b(const float * __restrict__ W, const float * __restrict__ x0, float * __restrict__ y0,
+                                int K, int N) {
+    __shared__ float red[32];
+    const int row = blockIdx.x, tok = blockIdx.y;
+    const float * x = x0 + (size_t) tok * K;
+    const float * wr = W + (size_t) row * K;
+    float w[RMS_NV], acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < RMS_NV; ++j) { const int i = threadIdx.x + 256 * j; w[j] = (i < K) ? wr[i] : 0.0f; }
+#pragma unroll
+    for (int j = 0; j < RMS_NV; ++j) { const int i = threadIdx.x + 256 * j; if (i < K) acc += w[j] * x[i]; }
+    const float dot = block_sum(acc, red);
+    if (threadIdx.x == 0) y0[(size_t) tok * N + row] = dot;
 }
 
 // NVFP4 SoA: qs u8 [E][N][K/2], sc u8 [E][N][K/16]. Fused over `slots` experts:
@@ -383,23 +777,11 @@ __device__ __forceinline__ float ue4m3_arith(uint32_t x) {
     return (x == 0x7F) ? 0.0f : (e ? norm : sub);
 }
 
-// Streaming loads for expert weights: each weight byte is read once per token, so keep it out of L1 (ld.global.nc.L1::no_allocate).
-// Measured on RTX A6000 (random weights, 8 experts): gate_up 46.6 -> 44.0 us, down 27.3 -> 26.5 us, bit-identical output.
-__device__ __forceinline__ uint4 ldg_stream128(const uint4 * p) {
-    uint4 r; asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p)); return r;
-}
-__device__ __forceinline__ uint32_t ldg_stream32(const uint32_t * p) {
-    uint32_t r; asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(p)); return r;
-}
-
 // Row-packed NVFP4 expert GEMV (the adopted decomposition, see engine/src/nvfp4_warp_split.cu).
 // A warp owns RP = 4 rows and walks RP*NCH (row, 16-byte chunk) units spread over its 32 lanes
 // (unit u = lane + 32 t). Consecutive lanes read consecutive chunks of one row, so the weight loads stay
 // 128-bit and coalesced. NCH = K/32. Lane utilization is 100% for K=2304 (288 units) and 90% for K=1152.
 // Measured on RTX 3090: gate_up 50.2 -> 41.5 us, down 29.4 -> 25.1 us, same results (rel diff ~1e-7).
-// The first round of weight loads (16-byte chunk + scale word) is issued BEFORE the activation vector is staged to shared memory and the block
-// barrier, so the staging latency overlaps the first DRAM latency. Same math, same lane mapping, same reduction order: output is bit-identical.
-// RTX A6000, random weights, 8 experts: gate_up 45.9 -> 39.7 us, down 27.9 -> 24.4 us (prefetching 2+ rounds is slower: register pressure).
 template <int NCH>
 __global__ void __launch_bounds__(128)
 nvfp4_gemv_pack4(const uint8_t * __restrict__ qs_all, const uint8_t * __restrict__ sc_all,
@@ -413,18 +795,11 @@ nvfp4_gemv_pack4(const uint8_t * __restrict__ qs_all, const uint8_t * __restrict
     const uint8_t * qs = qs_all + e * (int64_t) N * (K / 2);
     const uint8_t * sc = sc_all + e * (int64_t) N * (K / 16);
     const float * xin = x + slot * x_slot_stride;
+    // x is staged scaled by 2^15: the fp16-bit E2M1 decode below yields doubled values * 2^-15 (exact product)
+    for (int i = threadIdx.x; i < K; i += T) { const int b = i >> 6, r = i & 63; xs[b * 68 + r] = xin[i] * 32768.0f; }
+    __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int rowbase = (blockIdx.x * 4 + warp) * RP;
-    uint4 pa = make_uint4(0, 0, 0, 0);
-    uint32_t ps = 0;
-    if (lane < UNITS && rowbase < N) {                       // round 0: unit u = lane
-        const int rs0 = lane / NCH, c0 = lane - rs0 * NCH, row0 = rowbase + rs0;
-        pa = ldg_stream128(reinterpret_cast<const uint4 *>(qs + (size_t) row0 * (K / 2)) + c0);
-        ps = ldg_stream32(reinterpret_cast<const uint32_t *>(sc + (size_t) row0 * (K / 16)) + (c0 >> 1));
-    }
-    for (int i = threadIdx.x; i < K; i += T) { const int b = i >> 6, r = i & 63; xs[b * 68 + r] = xin[i]; }
-    if (threadIdx.x < 16) kt[threadIdx.x] = kE2M1d[threadIdx.x];
-    __syncthreads();
     if (rowbase >= N) return;
     float acc[RP];
 #pragma unroll
@@ -443,12 +818,8 @@ nvfp4_gemv_pack4(const uint8_t * __restrict__ qs_all, const uint8_t * __restrict
 #pragma unroll
                 for (int i = 0; i < 8; ++i) xv[i] = xb[i];
                 const float * xf = reinterpret_cast<const float *>(xv);
-                uint4 a; uint32_t sw;
-                if (u0 == 0) { a = pa; sw = ps; }
-                else {
-                    a = ldg_stream128(reinterpret_cast<const uint4 *>(qs + (size_t) row * (K / 2)) + c);
-                    sw = ldg_stream32(reinterpret_cast<const uint32_t *>(sc + (size_t) row * (K / 16)) + b);
-                }
+                const uint4 a = __ldg(reinterpret_cast<const uint4 *>(qs + (size_t) row * (K / 2)) + c);
+                const uint32_t sw = __ldg(reinterpret_cast<const uint32_t *>(sc + (size_t) row * (K / 16)) + b);
                 const uint32_t w[4] = {a.x, a.y, a.z, a.w};
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
@@ -458,7 +829,12 @@ nvfp4_gemv_pack4(const uint8_t * __restrict__ qs_all, const uint8_t * __restrict
                     for (int j = 0; j < 8; ++j) {
                         const int bi = h * 8 + j;
                         const uint32_t byte = (w[bi >> 2] >> (8 * (bi & 3))) & 0xFF;
-                        sub += kt[byte & 15] * xf[h * 16 + j] + kt[byte >> 4] * xf[h * 16 + j + 8];
+                        // E2M1 nibble -> fp16 bits (n&7)<<9 | (n&8)<<12 (value * 2^-15), both nibbles in one word; no LUT, no LDS
+                        const uint32_t bu = byte;
+                        const uint32_t wpair = ((bu << 9) & 0x0E00u) | ((bu << 12) & 0x8000u)
+                                             | ((bu << 21) & 0x0E000000u) | ((bu << 24) & 0x80000000u);
+                        const float2 vv = __half22float2(*reinterpret_cast<const __half2 *>(&wpair));
+                        sub += vv.x * xf[h * 16 + j] + vv.y * xf[h * 16 + j + 8];
                     }
                     tot += d * sub;
                 }
@@ -604,7 +980,10 @@ __global__ void k_mix2(const float * __restrict__ a, const float * __restrict__ 
 
 // Router: probs = sigmoid(logits), top-8 on probs + bias (ties: smallest index), weights = probs / (sum + 1e-20) * scale.
 // Single block of 128 threads (one per expert). Writes ids[8], wts[8].
-__global__ void k_router_top8(const float * __restrict__ logits, const float * __restrict__ bias,
+// Router selection tolerance: scores within this are a tie, broken by the lower expert index. Decode and chunk paths
+// then pick the same experts even when their last bits differ (a near-exact tie at the 8th expert flipped before).
+constexpr float ROUTE_TOL = 1e-6f;
+__device__ __forceinline__ void router_top8_dev(const float * __restrict__ logits, const float * __restrict__ bias,
                               int * __restrict__ ids, float * __restrict__ wts, float scale) {
     __shared__ float probs[128];
     __shared__ float sel[128];
@@ -625,7 +1004,7 @@ __global__ void k_router_top8(const float * __restrict__ logits, const float * _
         for (int off = 16; off > 0; off >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, v, off);
             const int oi = __shfl_xor_sync(0xffffffffu, idx, off);
-            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+            if (ov > v + ROUTE_TOL || (fabsf(ov - v) <= ROUTE_TOL && oi < idx)) { v = ov; idx = oi; }
         }
         if (lane == 0) { wv[warp] = v; wi[warp] = idx; }
         __syncthreads();
@@ -633,7 +1012,7 @@ __global__ void k_router_top8(const float * __restrict__ logits, const float * _
             float bv = wv[0];
             int bi = wi[0];
             for (int w = 1; w < 4; ++w)
-                if (wv[w] > bv || (wv[w] == bv && wi[w] < bi)) { bv = wv[w]; bi = wi[w]; }
+                if (wv[w] > bv + ROUTE_TOL || (fabsf(wv[w] - bv) <= ROUTE_TOL && wi[w] < bi)) { bv = wv[w]; bi = wi[w]; }
             chosen[k] = bi;
             ids[k] = bi;
         }
@@ -645,6 +1024,17 @@ __global__ void k_router_top8(const float * __restrict__ logits, const float * _
         sum += 1e-20f;
         for (int k = 0; k < 8; ++k) wts[k] = probs[chosen[k]] / sum * scale;
     }
+}
+
+__global__ void k_router_top8(const float * __restrict__ logits, const float * __restrict__ bias,
+                              int * __restrict__ ids, float * __restrict__ wts, float scale) {
+    router_top8_dev(logits, bias, ids, wts, scale);
+}
+// one block of NEXP threads per token: logits [M][NEXP] -> ids [M][8], wts [M][8]
+__global__ void k_router_top8_b(const float * __restrict__ logits, const float * __restrict__ bias,
+                                int * __restrict__ ids, float * __restrict__ wts, float scale) {
+    const int t = blockIdx.x;
+    router_top8_dev(logits + (size_t) t * 128, bias, ids + t * 8, wts + t * 8, scale);
 }
 
 // SITU on gate_up of the 8 slots: gu[s][0:1152] = gate, gu[s][1152:2304] = up, both scaled by gu_scale[expert].
@@ -948,23 +1338,30 @@ __global__ void k_clip_qr(const float * Qv, const float * qscale, float * Qc, in
 
 // K clip at pos (blocks [0,NKV)) and V rms at pos (blocks [NKV,2NKV)) in one launch; cache row stride NKV*dim.
 // blockDim = 256 (dim <= 256). Same math as k_clip_heads_pos and k_rms_heads_pos.
-__global__ void k_kclip_vrms_pos(const float * Kconv, float * kbase, float thr, const float * Vconv, float * vbase,
-                                 const int * pos_p, int NKVh, int dim, float eps) {
+constexpr int KV_BLK = 16;   // tokens per KV block (paged cache; see block table in inkling_model.cu)
+// ring > 0: sliding-window layer with a ring buffer of `ring` rows (row = j % ring); otherwise the block table.
+constexpr int SWA_RING = 1024 + 128;   // sliding-window ring rows: window (1024) + a chunk of 128, so a chunk's writes never reach a row an earlier token's window still needs
+__device__ __forceinline__ int kv_phys(const int * __restrict__ bt, int j, int ring) {
+    return ring > 0 ? j % ring : bt[j / KV_BLK] * KV_BLK + j % KV_BLK;
+}
+
+__global__ void k_kclip_vrms_pos(const float * Kconv, __half * kbase, float thr, const float * Vconv, __half * vbase,
+                                 const int * pos_p, int NKVh, int dim, float eps, const int * __restrict__ bt, int ring) {
     __shared__ float red[32];
     const int b = blockIdx.x, d = threadIdx.x;
-    const int pos = *pos_p;
+    const int pos = kv_phys(bt, *pos_p, ring);
     if (b < NKVh) {
         const float * in = Kconv + b * dim;
         float v = (d < dim) ? in[d] : 0.0f;
         const float ss = block_sum(d < dim ? v * v : 0.0f, red);
         const float f = fminf(1.0f, thr / (sqrtf(ss) + 1e-6f));
-        if (d < dim) kbase[(size_t) pos * NKVh * dim + b * dim + d] = v * f;
+        if (d < dim) kbase[(size_t) pos * NKVh * dim + b * dim + d] = __float2half(v * f);
     } else {
         const int h = b - NKVh;
         const float v = (d < dim) ? Vconv[h * dim + d] : 0.0f;
         const float ss = block_sum(v * v, red);
         const float inv = rsqrtf(ss / dim + eps);
-        if (d < dim) vbase[(size_t) pos * NKVh * dim + h * dim + d] = v * inv;
+        if (d < dim) vbase[(size_t) pos * NKVh * dim + h * dim + d] = __float2half(v * inv);
     }
 }
 
@@ -1035,45 +1432,132 @@ __global__ void k_ctrl_out(const float * __restrict__ cur, const float * __restr
 __global__ void k_attn_decode_gen(const float * __restrict__ Q, const float * __restrict__ Kc, const float * __restrict__ Vc,
                                   const float * __restrict__ R, const float * __restrict__ relW, const float * __restrict__ sink,
                                   const int * __restrict__ pos_p, int window, float * __restrict__ O,
-                                  const float * __restrict__ G, float * __restrict__ gated) {
-    const int pos = *pos_p;
+                                  const float * __restrict__ G, float * __restrict__ gated, const int * __restrict__ bt) {
+    // Online softmax over tiles of 1024 positions: any context length (full layers attend over pos+1 keys).
+    // The zero sink is the initial state (max 0, denominator 1), as in the one-tile formulation.
+    const int pos = *pos_p;   // logical; physical rows are kv_phys(bt, j)
     __shared__ float q[128];
     __shared__ float r[16];
     __shared__ float sc[1024];
-    __shared__ float denom;
+    __shared__ float mrun, denom, scale_sh;
     const int h = blockIdx.x, tid = threadIdx.x, kvh = h / 3;
     q[tid] = Q[h * 128 + tid];
     if (tid < 16) r[tid] = R[h * 16 + tid];
+    if (tid == 0) { mrun = 0.0f; denom = 1.0f; }
     __syncthreads();
     const int j0 = (window > 0 && pos - window + 1 > 0) ? pos - window + 1 : 0;
-    const int nk = pos - j0 + 1;
     const float inv_sqrt_d = 0.08838834764831845f;
-    for (int j = j0 + tid; j <= pos; j += blockDim.x) {
-        const int d = pos - j;
-        float rb = 0.0f;
-        if (d < 1024) {
-            for (int k = 0; k < 16; ++k) rb += relW[d * 16 + k] * r[k];
-        }
-        const float bias = rb - sink[h];
-        const float * kp = Kc + ((size_t) j * 8 + kvh) * 128;
-        float dot = 0.0f;
-        for (int dd = 0; dd < 128; ++dd) dot += q[dd] * kp[dd];
-        sc[j - j0] = dot * inv_sqrt_d + bias;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        float m = 0.0f;
-        for (int i = 0; i < nk; ++i) m = fmaxf(m, sc[i]);
-        float den = expf(-m);
-        for (int i = 0; i < nk; ++i) { sc[i] = expf(sc[i] - m); den += sc[i]; }
-        denom = den;
-    }
-    __syncthreads();
     float o = 0.0f;
-    for (int i = 0; i < nk; ++i) o += sc[i] * Vc[((size_t) (j0 + i) * 8 + kvh) * 128 + tid];
+    for (int t0 = j0; t0 <= pos; t0 += 1024) {
+        const int t1 = min(pos, t0 + 1023);
+        const int n = t1 - t0 + 1;
+        for (int j = t0 + tid; j <= t1; j += blockDim.x) {
+            const int d = pos - j;
+            float rb = 0.0f;
+            if (d < 1024) {
+                for (int k = 0; k < 16; ++k) rb += relW[d * 16 + k] * r[k];
+            }
+            const float bias = rb - sink[h];
+            const float * kp = Kc + ((size_t) kv_phys(bt, j, window > 0 ? SWA_RING : 0) * 8 + kvh) * 128;
+            float dot = 0.0f;
+            for (int dd = 0; dd < 128; ++dd) dot += q[dd] * kp[dd];
+            sc[j - t0] = dot * inv_sqrt_d + bias;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float tm = mrun;
+            for (int i = 0; i < n; ++i) tm = fmaxf(tm, sc[i]);
+            const float scale = expf(mrun - tm);
+            denom *= scale;
+            for (int i = 0; i < n; ++i) { sc[i] = expf(sc[i] - tm); denom += sc[i]; }
+            mrun = tm;
+            scale_sh = scale;
+        }
+        __syncthreads();
+        o *= scale_sh;
+        for (int i = 0; i < n; ++i) o += sc[i] * Vc[((size_t) kv_phys(bt, t0 + i, window > 0 ? SWA_RING : 0) * 8 + kvh) * 128 + tid];
+        __syncthreads();
+    }
     O[h * 128 + tid] = o / denom;
     // gate fused in: gated = O * sigmoid(G)   (same as k_gate_mul)
     if (G) gated[h * 128 + tid] = (o / denom) * (1.0f / (1.0f + expf(-G[h * 128 + tid])));
+}
+
+// Split-KV decode attention (flash-decoding). Grid (NH heads, ASPLIT splits): each block owns a chunk of the
+// visible positions for one head, warp-cooperative dot products over coalesced K rows, and an online softmax
+// over 512-position tiles. k_attn_combine merges the splits and adds the zero sink (logit 0), then gates.
+constexpr int ASPLIT = 16;
+constexpr int ATILE = 512;
+__global__ void __launch_bounds__(128) k_attn_split(const float * __restrict__ Q, const __half * __restrict__ Kc,
+                                                    const __half * __restrict__ Vc, const float * __restrict__ R,
+                                                    const float * __restrict__ relW, const float * __restrict__ sink,
+                                                    const int * __restrict__ pos_p, int window, float * __restrict__ part,
+                                                    const int * __restrict__ bt) {
+    const int pos = *pos_p;
+    const int h = blockIdx.x, sp = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, kvh = h / 3;
+    __shared__ float r[16];
+    __shared__ float sc[ATILE];
+    __shared__ float mrun, drun, scale_sh;
+    const float4 q4 = reinterpret_cast<const float4 *>(Q + h * 128)[lane];
+    if (tid < 16) r[tid] = R[h * 16 + tid];
+    if (tid == 0) { mrun = -1e30f; drun = 0.0f; }
+    __syncthreads();
+    const int j0 = (window > 0 && pos - window + 1 > 0) ? pos - window + 1 : 0;
+    const int nk = pos - j0 + 1;
+    const int chunk = (nk + ASPLIT - 1) / ASPLIT;
+    const int a = j0 + sp * chunk, b = min(pos, a + chunk - 1);
+    const float inv_sqrt_d = 0.08838834764831845f;
+    float o = 0.0f;
+    for (int t0 = a; t0 <= b; t0 += ATILE) {
+        const int t1 = min(b, t0 + ATILE - 1), n = t1 - t0 + 1;
+        for (int jj = warp; jj < n; jj += 4) {
+            const int j = t0 + jj, d = pos - j;
+            const __half2 * kp = reinterpret_cast<const __half2 *>(Kc + ((size_t) kv_phys(bt, j, window > 0 ? SWA_RING : 0) * 8 + kvh) * 128) + 2 * lane;
+            const float2 k01 = __half22float2(kp[0]), k23 = __half22float2(kp[1]);
+            const float4 kv = make_float4(k01.x, k01.y, k23.x, k23.y);
+            float dot = q4.x * kv.x + q4.y * kv.y + q4.z * kv.z + q4.w * kv.w;
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            if (lane == 0) {
+                float rb = 0.0f;
+                if (d < 1024) for (int k = 0; k < 16; ++k) rb += relW[d * 16 + k] * r[k];
+                sc[jj] = dot * inv_sqrt_d + (rb - sink[h]);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float tm = mrun;
+            for (int i = 0; i < n; ++i) tm = fmaxf(tm, sc[i]);
+            const float scale = expf(mrun - tm);
+            drun *= scale;
+            for (int i = 0; i < n; ++i) { sc[i] = expf(sc[i] - tm); drun += sc[i]; }
+            mrun = tm;
+            scale_sh = scale;
+        }
+        __syncthreads();
+        o *= scale_sh;
+        for (int i = 0; i < n; ++i) o += sc[i] * __half2float(Vc[((size_t) kv_phys(bt, t0 + i, window > 0 ? SWA_RING : 0) * 8 + kvh) * 128 + tid]);
+        __syncthreads();
+    }
+    float * dst = part + ((size_t) h * ASPLIT + sp) * 130;
+    if (tid == 0) { dst[0] = mrun; dst[1] = drun; }
+    dst[2 + tid] = o;
+}
+
+// Merge the splits of each head (the zero sink is the initial state: max 0, denominator 1), then gate.
+__global__ void k_attn_combine(const float * __restrict__ part, float * __restrict__ O, const float * __restrict__ G,
+                               float * __restrict__ gated) {
+    const int h = blockIdx.x, tid = threadIdx.x;
+    float M = 0.0f;
+    for (int sp = 0; sp < ASPLIT; ++sp) M = fmaxf(M, part[((size_t) h * ASPLIT + sp) * 130]);
+    float D = expf(-M), o = 0.0f;
+    for (int sp = 0; sp < ASPLIT; ++sp) {
+        const float * src = part + ((size_t) h * ASPLIT + sp) * 130;
+        const float w = expf(src[0] - M);
+        D += w * src[1];
+        o += w * src[2 + tid];
+    }
+    O[h * 128 + tid] = o / D;
+    if (G) gated[h * 128 + tid] = (o / D) * (1.0f / (1.0f + expf(-G[h * 128 + tid])));
 }
 
 __global__ void k_softcap_cut(float * __restrict__ logits, int n, float cap) {
@@ -1180,13 +1664,15 @@ __global__ void k_scale_tau_pos(float * __restrict__ v, int n, const int * __res
 }
 
 // Argmax over n logits (first index on ties); single block of 1024 threads, writes out[0].
-__global__ void k_argmax(const float * __restrict__ logits, int n, int * __restrict__ out) {
+// Greedy argmax over the tokens allowed by `allow` (one byte per token; 0 = forbidden). Read at run time, so a
+// graph captured once follows mask changes made between launches.
+__global__ void k_argmax(const float * __restrict__ logits, int n, int * __restrict__ out, const unsigned char * __restrict__ allow) {
     __shared__ float bv[32];
     __shared__ int bi[32];
     float v = -INFINITY;
     int idx = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x)
-        if (logits[i] > v) { v = logits[i]; idx = i; }
+        if (allow[i] && logits[i] > v) { v = logits[i]; idx = i; }
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_xor_sync(0xffffffffu, v, off);
         const int oi = __shfl_xor_sync(0xffffffffu, idx, off);
@@ -1361,4 +1847,396 @@ __global__ void k_ctrl_gf_warp(const float * cur, const float * __restrict__ msg
         f += __shfl_xor_sync(0xffffffffu, f, off);
     }
     if (lane == 0) out[i] = (1.0f - tanhf(f)) * cur[i] + tanhf(g) * msg[i];
+}
+
+// Grouped multi-token GEMV: the jobs of one launch (rows split over warps as in gemv_q8group); job.x and job.y hold M
+// token rows (strides K and N). Same per-token arithmetic as gemv_q8_tokens / gemv_q8group.
+template <int R, int NBL>
+__global__ void __launch_bounds__(128) gemv_q8g_tokens(Q8Group G, int K, int M) {
+    __shared__ int xh[8 * 128], xl[8 * 128];
+    __shared__ float sh[128], sl[128];
+    const int nb = K / 32;
+    const int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    int ji = 0;
+    while (ji < G.nj - 1 && gw >= G.warps_end[ji]) ++ji;
+    const Q8Job J = G.j[ji];
+    const int first_warp = ji == 0 ? 0 : G.warps_end[ji - 1];
+    const int row0 = (gw - first_warp) * R;
+    const bool active = row0 < J.N;
+    uint4 wq[R][NBL][2];
+    __half ws[R][NBL];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        const bool ok = active && row < J.N;
+        const uint4 * q = reinterpret_cast<const uint4 *>(J.qs + (size_t) (ok ? row : 0) * K);
+        const __half * srow = J.sc + (size_t) (ok ? row : 0) * nb;
+#pragma unroll
+        for (int i = 0; i < NBL; ++i) {
+            const int b = lane + 32 * i;
+            const int bb = (ok && b < nb) ? b : 0;
+            wq[r][i][0] = __ldg(q + bb * 2);
+            wq[r][i][1] = __ldg(q + bb * 2 + 1);
+            ws[r][i] = srow[bb];
+        }
+    }
+    for (int tk = 0; tk < M; ++tk) {
+        const float * x_t = J.x + (size_t) tk * K;
+        __syncthreads();
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        const float4 * xb = reinterpret_cast<const float4 *>(x_t + b * 32);
+        float4 v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = __ldg(xb + i);
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const float s1 = amax * (1.0f / 127.0f);
+        // residual after the high limb, quantized with its own scale
+        float rmax = 0.0f;
+        int hq[32];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float vv[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int q = __float2int_rn(vv[k] * inv);
+                hq[i * 4 + k] = q;
+                rmax = fmaxf(rmax, fabsf(vv[k] - (float) q * s1));
+            }
+        }
+        const float inv2 = rmax > 0.0f ? 127.0f / rmax : 0.0f;
+        sh[b] = s1;
+        sl[b] = rmax * (1.0f / 127.0f);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float vv[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+            int ph = 0, pl = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int q = hq[i * 4 + k];
+                const int ql = __float2int_rn((vv[k] - (float) q * s1) * inv2);
+                ph |= (q & 0xff) << (8 * k);
+                pl |= (ql & 0xff) << (8 * k);
+            }
+            xh[i * 128 + b] = ph;
+            xl[i * 128 + b] = pl;
+        }
+    }
+        __syncthreads();
+        if (!active) continue;
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float a = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NBL; ++i) {
+                const int b = lane + 32 * i;
+                if (b < nb) {
+                    const uint4 a0 = wq[r][i][0], a1 = wq[r][i][1];
+                    const int w[8] = {(int) a0.x, (int) a0.y, (int) a0.z, (int) a0.w,
+                                      (int) a1.x, (int) a1.y, (int) a1.z, (int) a1.w};
+                    int th = 0, tl = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        th = __dp4a(w[j], xh[j * 128 + b], th);
+                        tl = __dp4a(w[j], xl[j * 128 + b], tl);
+                    }
+                    a += __half2float(ws[r][i]) * ((float) th * sh[b] + (float) tl * sl[b]);
+                }
+            }
+            acc[r] = a;
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float a = acc[r];
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+            if (lane == 0 && row0 + r < J.N) J.y[(size_t) tk * J.N + row0 + r] = a;
+        }
+    }
+}
+
+// Quantize the M token rows of up to three inputs (block = (input v, token tk)) into the limbs of the grouped GEMV:
+// qx[v][tk][16][nb] (high limbs 0..7, low limbs 8..15 per block), qsx[v][tk][2][nb]. Same arithmetic as the prologue.
+__global__ void __launch_bounds__(128) k_q8_quant_xvm(const float * __restrict__ x0, const float * __restrict__ x1,
+                                                      const float * __restrict__ x2, int K, int M,
+                                                      int * __restrict__ qx, float * __restrict__ qsx) {
+    const int nb = K / 32;
+    const int v = blockIdx.x, tk = blockIdx.y;
+    const float * x_base = v == 0 ? x0 : (v == 1 ? x1 : x2);
+    const float * x_t = x_base + (size_t) tk * K;
+    int * xh_out = qx + ((size_t) v * M + tk) * 16 * nb;
+    float * sx_out = qsx + ((size_t) v * M + tk) * 2 * nb;
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        const float4 * xb = reinterpret_cast<const float4 *>(x_t + b * 32);
+        float4 v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = __ldg(xb + i);
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const float s1 = amax * (1.0f / 127.0f);
+        // residual after the high limb, quantized with its own scale
+        float rmax = 0.0f;
+        int hq[32];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float vv[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int q = __float2int_rn(vv[k] * inv);
+                hq[i * 4 + k] = q;
+                rmax = fmaxf(rmax, fabsf(vv[k] - (float) q * s1));
+            }
+        }
+        const float inv2 = rmax > 0.0f ? 127.0f / rmax : 0.0f;
+        sx_out[b] = s1;
+        sx_out[nb + b] = rmax * (1.0f / 127.0f);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float vv[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+            int ph = 0, pl = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int q = hq[i * 4 + k];
+                const int ql = __float2int_rn((vv[k] - (float) q * s1) * inv2);
+                ph |= (q & 0xff) << (8 * k);
+                pl |= (ql & 0xff) << (8 * k);
+            }
+            xh_out[i * nb + b] = ph;
+            xh_out[(8 + i) * nb + b] = pl;
+        }
+    }
+}
+
+// Grouped GEMV reading pre-quantized limbs (k_q8_quant_xvm); J.qx / J.qsx point at token 0 of the job's input.
+template <int R, int NBL>
+__global__ void __launch_bounds__(128) gemv_q8g_pq(Q8Group G, int K, int M) {
+    // no shared memory and no barriers: every warp reads its token's pre-quantized limbs from global memory (the
+    // same integer products and the same float expression as gemv_q8group)
+    const int nb = K / 32;
+    const int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    int ji = 0;
+    while (ji < G.nj - 1 && gw >= G.warps_end[ji]) ++ji;
+    const Q8Job J = G.j[ji];
+    const int first_warp = ji == 0 ? 0 : G.warps_end[ji - 1];
+    const int row0 = (gw - first_warp) * R;
+    const bool active = row0 < J.N;
+    if (!active) return;
+    uint4 wq[R][NBL][2];
+    __half ws[R][NBL];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        const bool ok = row < J.N;
+        const uint4 * q = reinterpret_cast<const uint4 *>(J.qs + (size_t) (ok ? row : 0) * K);
+        const __half * srow = J.sc + (size_t) (ok ? row : 0) * nb;
+#pragma unroll
+        for (int i = 0; i < NBL; ++i) {
+            const int b = lane + 32 * i;
+            const int bb = (ok && b < nb) ? b : 0;
+            wq[r][i][0] = __ldg(q + bb * 2);
+            wq[r][i][1] = __ldg(q + bb * 2 + 1);
+            ws[r][i] = srow[bb];
+        }
+    }
+    for (int tk = 0; tk < M; ++tk) {
+        const int * qxt = J.qx + (size_t) tk * 16 * nb;
+        const float * qst = J.qsx + (size_t) tk * 2 * nb;
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float a = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NBL; ++i) {
+                const int b = lane + 32 * i;
+                if (b < nb) {
+                    const uint4 a0 = wq[r][i][0], a1 = wq[r][i][1];
+                    const int w[8] = {(int) a0.x, (int) a0.y, (int) a0.z, (int) a0.w,
+                                      (int) a1.x, (int) a1.y, (int) a1.z, (int) a1.w};
+                    int th = 0, tl = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        th = __dp4a(w[j], qxt[j * nb + b], th);
+                        tl = __dp4a(w[j], qxt[(8 + j) * nb + b], tl);
+                    }
+                    a += __half2float(ws[r][i]) * ((float) th * qst[b] + (float) tl * qst[nb + b]);
+                }
+            }
+            acc[r] = a;
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float a = acc[r];
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+            if (lane == 0 && row0 + r < J.N) J.y[(size_t) tk * J.N + row0 + r] = a;
+        }
+    }
+}
+
+// ---- chunk versions of the per-token conv / SwiGLU kernels: one launch for all M tokens. Each thread walks the tokens
+// in order (the conv state is a recurrence over the chunk), so the arithmetic per token is the per-token kernel's.
+__global__ void k_conv4_pair_seq(const float * in0, float * st0, const float * __restrict__ w0, float * out0,
+                                 const float * in1, float * st1, const float * __restrict__ w1, float * out1, int C, int M) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const float * in = blockIdx.y ? in1 : in0;
+    float * st = blockIdx.y ? st1 : st0;
+    const float * w = blockIdx.y ? w1 : w0;
+    float * out = blockIdx.y ? out1 : out0;
+    float h0 = st[c], h1 = st[C + c], h2 = st[2 * C + c];
+    for (int t = 0; t < M; ++t) {
+        const float cur = in[(size_t) t * C + c];
+        const float y = w[c * 4 + 0] * h0 + w[c * 4 + 1] * h1 + w[c * 4 + 2] * h2 + w[c * 4 + 3] * cur;
+        out[(size_t) t * C + c] = (cur + y) * 0.44721359549995794f;
+        h0 = h1; h1 = h2; h2 = cur;
+    }
+    st[c] = h0; st[C + c] = h1; st[2 * C + c] = h2;
+}
+
+// dynamic taps per token: dyn is [M][32]; same arithmetic as k_conv4_dyn for each token in order
+__global__ void k_conv4_dyn_seq(const float * __restrict__ in, float * __restrict__ state, const float * __restrict__ w,
+                                const float * __restrict__ dyn, float * __restrict__ out, int C, int M) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int head = c / (C / 8);
+    float h0 = state[c], h1 = state[C + c], h2 = state[2 * C + c];
+    for (int t = 0; t < M; ++t) {
+        const float cur = in[(size_t) t * C + c];
+        const float * tap = dyn + (size_t) t * 32 + head * 4;
+        const float y = w[c * 4 + 0] * h0 + w[c * 4 + 1] * h1 + w[c * 4 + 2] * h2 + w[c * 4 + 3] * cur
+                      + tap[0] * cur + tap[1] * h2 + tap[2] * h1 + tap[3] * h0;
+        out[(size_t) t * C + c] = (cur + y) * (1.0f / 3.0f);
+        h0 = h1; h1 = h2; h2 = cur;
+    }
+    state[c] = h0; state[C + c] = h1; state[2 * C + c] = h2;
+}
+
+// post-attention conv with residual, token order: out = res + conv(in) (or conv(in) when add == 0); ffin = the result
+__global__ void k_conv4_res_seq(const float * in, float * state, const float * __restrict__ w, float * cur, float * ffin,
+                                int C, int M, int add) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float h0 = state[c], h1 = state[C + c], h2 = state[2 * C + c];
+    for (int t = 0; t < M; ++t) {
+        const size_t o = (size_t) t * C + c;
+        const float cu = in[o];
+        const float y = w[c * 4 + 0] * h0 + w[c * 4 + 1] * h1 + w[c * 4 + 2] * h2 + w[c * 4 + 3] * cu;
+        const float v = (cu + y) * 0.44721359549995794f;   // 1/sqrt(5)
+        const float r = add ? cur[o] + v : v;
+        cur[o] = r;
+        ffin[o] = r;
+        h0 = h1; h1 = h2; h2 = cu;
+    }
+    state[c] = h0; state[C + c] = h1; state[2 * C + c] = h2;
+}
+
+// block append for all tokens of the chunk: blk[t][nb0] = cur[t] (before the residual update); every token has block count nb0
+__global__ void k_blk_append(const float * __restrict__ cur, float * __restrict__ blk, long blk_stride, int nb0, int C) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= C) return;
+    blk[(size_t) t * blk_stride + (size_t) nb0 * C + i] = cur[(size_t) t * C + i];
+}
+
+// SwiGLU for all tokens: blockIdx.z is the token (gu [M][NUSED][2*1152], ids [M][NUSED], h [M][NUSED][1152])
+__global__ void k_situ_seq(const float * __restrict__ gu, const float * __restrict__ gu_scale, const int * __restrict__ ids,
+                           float * __restrict__ h, float beta, float lb) {
+    const int s = blockIdx.y, t = blockIdx.z;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 1152) return;
+    const int * ids_t = ids + t * 8;
+    const float * gu_t = gu + (size_t) t * 8 * 2304;
+    const float sc = gu_scale[ids_t[s]];
+    const float g = gu_t[s * 2304 + i] * sc;
+    const float u = gu_t[s * 2304 + 1152 + i] * sc;
+    const float act = beta * tanhf(g / beta) * (1.0f / (1.0f + expf(-g)));
+    const float up = lb * tanhf(u / lb);
+    h[((size_t) t * 8 + s) * 1152 + i] = act * up;
+}
+
+// C5 for the chunk: weighted expert sum (moe) and the post-MoE conv with residual, all tokens in order (recurrence in state).
+// dn [M][NUSED][C], ids/wts [M][NUSED], res/out [M][C], moe [M][C] (per-token arithmetic of k_moe_conv_res).
+__global__ void k_moe_conv_res_seq(const float * __restrict__ dn, const float * __restrict__ dn_scale, const int * __restrict__ ids,
+                                   const float * __restrict__ wts, float * __restrict__ moe, float * state,
+                                   const float * __restrict__ w, const float * res, float * out, int C, int M) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float h0 = state[c], h1 = state[C + c], h2 = state[2 * C + c];
+    for (int t = 0; t < M; ++t) {
+        const int * ids_t = ids + t * 8;
+        const float * wts_t = wts + t * 8;
+        const float * dn_t = dn + (size_t) t * 8 * C;
+        float acc = 0.0f;
+        for (int s2 = 0; s2 < 8; ++s2) acc += wts_t[s2] * dn_scale[ids_t[s2]] * dn_t[s2 * C + c];
+        moe[(size_t) t * C + c] = acc;
+        const float y = w[c * 4 + 0] * h0 + w[c * 4 + 1] * h1 + w[c * 4 + 2] * h2 + w[c * 4 + 3] * acc;
+        const float v = (acc + y) * 0.44721359549995794f;
+        out[(size_t) t * C + c] = res[(size_t) t * C + c] + v;
+        h0 = h1; h1 = h2; h2 = acc;
+    }
+    state[c] = h0; state[C + c] = h1; state[2 * C + c] = h2;
+}
+
+// ---- token-parallel chunk conv. The conv state holds the last three inputs, so the output of token t depends only on
+// inputs of tokens t-3..t (or the state for t < 3): every (channel, token) pair is independent. Same expressions as the
+// sequential kernels (the sequential versions are kept above for reference).
+__device__ __forceinline__ float conv_hist(const float * in, const float * state, int j, int C, int c) {
+    return j >= 0 ? in[(size_t) j * C + c] : state[(size_t) (j + 3) * C + c];
+}
+
+// moe weighted sum for every (token, channel): moe[t][c] = sum_s wts[t][s] * dn_scale[ids[t][s]] * dn[t][s][c]
+__global__ void k_moe_acc_par(const float * __restrict__ dn, const float * __restrict__ dn_scale, const int * __restrict__ ids,
+                              const float * __restrict__ wts, float * __restrict__ moe, int C, int M) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (c >= C) return;
+    const int * ids_t = ids + t * 8;
+    const float * wts_t = wts + t * 8;
+    const float * dn_t = dn + (size_t) t * 8 * C;
+    float acc = 0.0f;
+    for (int s2 = 0; s2 < 8; ++s2) acc += wts_t[s2] * dn_scale[ids_t[s2]] * dn_t[s2 * C + c];
+    moe[(size_t) t * C + c] = acc;
+}
+
+// short conv with residual over the chunk: out[t] = add ? res[t] + v : v, v = (cur + y) / sqrt(5); ffin (optional) = out
+__global__ void k_conv_res_par(const float * in, const float * state, const float * __restrict__ w, const float * res,
+                               float * out, float * ffin, int C, int M, int add) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (c >= C) return;
+    const float h0 = conv_hist(in, state, t - 3, C, c), h1 = conv_hist(in, state, t - 2, C, c), h2 = conv_hist(in, state, t - 1, C, c);
+    const size_t o = (size_t) t * C + c;
+    const float cu = in[o];
+    const float y = w[c * 4 + 0] * h0 + w[c * 4 + 1] * h1 + w[c * 4 + 2] * h2 + w[c * 4 + 3] * cu;
+    const float v = (cu + y) * 0.44721359549995794f;
+    const float r = add ? res[o] + v : v;
+    out[o] = r;
+    if (ffin) ffin[o] = r;
+}
+
+// K and V short convs without residual, one launch (blockIdx.z = 0 for K, 1 for V)
+__global__ void k_conv_pair_par(const float * in0, const float * st0, const float * __restrict__ w0, float * out0,
+                                const float * in1, const float * st1, const float * __restrict__ w1, float * out1, int C, int M) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (c >= C) return;
+    const float * in = blockIdx.z ? in1 : in0;
+    const float * st = blockIdx.z ? st1 : st0;
+    const float * w = blockIdx.z ? w1 : w0;
+    float * out = blockIdx.z ? out1 : out0;
+    const float h0 = conv_hist(in, st, t - 3, C, c), h1 = conv_hist(in, st, t - 2, C, c), h2 = conv_hist(in, st, t - 1, C, c);
+    const size_t o = (size_t) t * C + c;
+    const float cu = in[o];
+    const float y = w[c * 4 + 0] * h0 + w[c * 4 + 1] * h1 + w[c * 4 + 2] * h2 + w[c * 4 + 3] * cu;
+    out[o] = (cu + y) * 0.44721359549995794f;
+}
+
+// state after the chunk: the last three inputs (must run after the token-parallel kernels that read the old state)
+__global__ void k_conv_state_seq(const float * in, float * state, int C, int M) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const float a = conv_hist(in, state, M - 3, C, c), b = conv_hist(in, state, M - 2, C, c), d = conv_hist(in, state, M - 1, C, c);
+    state[c] = a; state[C + c] = b; state[2 * C + c] = d;
 }

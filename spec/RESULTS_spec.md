@@ -145,3 +145,18 @@ Approximate parts: sampling uses the batch-kernel logits (same numeric caveat as
 ## 7. Reproduce
 `tools/run_spec_all.sh [build prompts bench exact oracle sampler trials sample msweep copysweep widesweep table]` (about 1.5 h for everything; prompts need `~/rrr/venv-conv/bin/python`). Binary: `mikasa_spec`.
 Key flags: `--lean --kv16 --nslots 1 --maxctx 8192 --pf-fast 512 --prefill data/spec/NAME.txt --gen-long 1000 OUT.txt --spec K [--spec-m 1] [--spec-copy 4] [--spec-wide 8] [--temp T --seed S]`.
+
+## Harness engine: adaptive prompt-lookup speculation (exact to plain decoding of the same build)
+Scripts: `spec/adaptive.py` (cost-table width choice, low-acceptance plain fallback with backed-off probes, chained
+prompt-lookup drafts up to K=31), `spec/breakdown.py` (time breakdown per verify / snap / restore / feed / Python).
+256 new tokens, end-to-end including prompt prefill, one run per prompt:
+
+| workload | plain tok/s | adaptive tok/s | accept | identical to plain |
+|---|---:|---:|---:|---|
+| standard 544-token prompt | 84.5 | 333.4 | 1.00 | yes |
+| copy code | 95.6 | 384.6 | 0.95 | yes |
+| repeated code | 89.1 | 415.5 | 1.00 | yes |
+
+Breakdown (standard 544, decode only): verify 99% of decode time; snap 0.1%; restore and Python negligible. Chained
+drafts raised mean K from 13.8 to 24.6-27 (K=31 used 8 of 11 verifies). The earlier 170 tok/s figure included prefill.
+Caveat: these runs were not repeated and GPU load from other processes was not controlled.
