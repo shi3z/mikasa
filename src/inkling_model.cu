@@ -614,6 +614,7 @@ int main(int argc, char ** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) LA.spec.seed = (unsigned) std::atoll(argv[++i]);
         else if (std::strcmp(argv[i], "--spec-trials") == 0 && i + 1 < argc) LA.spec.trials = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--spec-copy") == 0 && i + 1 < argc) LA.spec.copy_min = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--spec-chained") == 0 && i + 1 < argc) LA.spec.chained = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--spec-wide") == 0 && i + 1 < argc) LA.spec.wide = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--sampler-test") == 0) LA.spec.sampler_test = true;
         else if (std::strcmp(argv[i], "--multi-check") == 0) LA.multi_check = true;

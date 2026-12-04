@@ -24,6 +24,7 @@ struct SpecArgs {
     bool sampler_test = false;
     int trials = 0;
     int wide = 0;               // >0: verify passes with more than `wide` rows (up to 64) use the tensor-core prefill path (greedy only, not bit-identical to B=1 decoding)
+    int chained = 1;            // 1: an n-gram draft shorter than k is extended by re-matching on the drafted tokens (virtual pushes, undone after the step)
     int copy_min = 0;           // >0: copy proposer (3-gram index, longest backward match <= 64 of the 64 latest occurrences, sticky continuation) is tried first; min candidate tokens
 };
 
@@ -116,6 +117,15 @@ struct NgramIndex {
             if (it != head.end()) { prev[e] = it->second; it->second = e; } else head[k] = e;
         }
     }
+    // undo the last push (only for virtual, temporary pushes made while drafting)
+    void pop() {
+        const int e = (int) ctx.size() - 1;
+        if (e + 1 >= M) {
+            const uint64_t k = key(e);
+            if (prev[e] >= 0) head[k] = prev[e]; else head.erase(k);
+        }
+        ctx.pop_back(); prev.pop_back();
+    }
     // best earlier occurrence of the suffix: returns match length (0 = none), *cont = index of the first continuation token
     int find(int * cont) const {
         const int n = (int) ctx.size();
@@ -132,6 +142,23 @@ struct NgramIndex {
         return best;
     }
 };
+
+// chained n-gram draft: the history continuation at cont (up to kmax tokens), extended while the drafted sequence still has a
+// match (each drafted token is pushed temporarily, so the next lookup sees it). The index is restored before returning.
+static std::vector<int> chain_draft(NgramIndex & NG, int cont, int kmax) {
+    std::vector<int> d;
+    int pushes = 0;
+    const int hist = std::min(kmax, (int) NG.ctx.size() - cont);
+    for (int i = 0; i < hist; ++i) { d.push_back(NG.ctx[cont + i]); NG.push(d.back()); ++pushes; }
+    while ((int) d.size() < kmax) {
+        int c2 = -1;
+        const int Lc = NG.find(&c2);
+        if (Lc == 0 || c2 < 0 || c2 >= (int) NG.ctx.size()) break;
+        d.push_back(NG.ctx[c2]); NG.push(d.back()); ++pushes;
+    }
+    for (int i = 0; i < pushes; ++i) NG.pop();
+    return d;
+}
 
 struct SpecStats {
     long copy_steps = 0, steps = 0, tokens = 0, drafted = 0, accepted = 0, nodraft_steps = 0;
@@ -373,22 +400,28 @@ static int run_spec(Engine & g, BatchState & X, const SpecArgs & A, const std::v
                     const bool st = sticky >= 1 && sticky < l && NG.ctx[sticky - 1] == out.back();
                     if (st) c2 = sticky; else { Lc = NGC.find(&c2); if (Lc == 0) c2 = -1; }
                     if (c2 >= 0) {
-                        const int avail = std::min(Kmax, l - c2);
+                        // chained: the copy continuation extended by re-matching on the drafted tokens (copy index, undone after the draft)
+                        std::vector<int> d;
+                        if (A.chained) d = chain_draft(NGC, c2, Kmax);
+                        else for (int i = 0; i < std::min(Kmax, l - c2); ++i) d.push_back(NG.ctx[c2 + i]);
+                        const int avail = (int) d.size();
                         if (avail >= A.copy_min) {
                             const int b = st ? 8 : (Lc >= 32 ? 9 : bucket(Lc));
                             const int kk = choose(b, avail);
                             if (kk > 0) { k = kk; cont = c2; L = Lc ? Lc : 1; bk = b; used = true; copy_steps++; sticky = c2;
-                                          for (int i = 0; i < k; ++i) toks[1 + i] = NG.ctx[cont + i]; }
+                                          for (int i = 0; i < k; ++i) toks[1 + i] = d[i]; }
                         }
                     }
                 }
                 if (!used) {
                     L = NG.find(&cont);
                     if (L > 0) {
-                        const int avail = std::min(Kmax, (int) NG.ctx.size() - cont);
                         bk = bucket(L);
-                        k = choose(bk, avail);
-                        for (int i = 0; i < k; ++i) toks[1 + i] = NG.ctx[cont + i];
+                        std::vector<int> d;
+                        if (A.chained) d = chain_draft(NG, cont, Kmax);
+                        else for (int i = 0; i < std::min(Kmax, (int) NG.ctx.size() - cont); ++i) d.push_back(NG.ctx[cont + i]);
+                        k = choose(bk, (int) d.size());
+                        for (int i = 0; i < k; ++i) toks[1 + i] = d[i];
                     }
                 }
             }
