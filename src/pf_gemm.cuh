@@ -15,6 +15,11 @@
 #include <cstdint>
 
 #define PF_DEV __device__ __forceinline__
+#ifndef PF_NOPRED
+#define PF_NOPRED 1
+#endif
+// PF_NOPRED: the n8 tile predicate is dropped (inactive columns are computed and not stored; per-column results are unchanged)
+#define PF_COND(c) (PF_NOPRED || (c))
 
 constexpr int PF_BK = 64;       // k per pipeline stage
 constexpr int PF_NST = 3;       // cp.async stages
@@ -72,6 +77,11 @@ PF_DEV uint32_t pf_ue4m3_h2(uint32_t x) {
     return b | (b << 16);
 }
 
+// UE4M3 -> half2 table (exactly pf_ue4m3_h2 for every byte); filled once per block
+PF_DEV void pf_fill_lut(uint32_t * lut) {
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) lut[i] = pf_ue4m3_h2((uint32_t) i);
+}
+
 // swizzle of the 16-byte units of a 128-byte activation row (row n of the tile)
 template <int FMT> PF_DEV int pf_swz(int n) { return FMT == PF_Q8 ? 2 * (n & 3) : ((n & 1) | (((n >> 1) & 1) << 2)); }
 
@@ -88,7 +98,7 @@ struct PFTile {
 
 template <int FMT, int TB, class OutFn>
 PF_DEV void pf_tile(const uint32_t * __restrict__ wq, const void * __restrict__ wsc, int nb, int K, const __half * const (&xrow)[TB / 16],
-                    int cnt, __half * smem, OutFn out) {
+                    int cnt, __half * smem, const uint32_t * lut, OutFn out) {
     constexpr int NT = TB / 8;
     constexpr int LD = TB * PF_BK;                       // halves per stage
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -168,7 +178,7 @@ PF_DEV void pf_tile(const uint32_t * __restrict__ wq, const void * __restrict__ 
                     const int unit = 4 * j + 2 * h + (q >> 1);
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
-                        if (nt < ntact) {
+                        if (PF_COND(nt < ntact)) {
                             const int n = nt * 8 + r;
                             const uint2 bb = pf_lds64(tile + n * PF_BK + ((unit ^ pf_swz<FMT>(n)) << 3) + 4 * (q & 1));
 #pragma unroll
@@ -185,7 +195,7 @@ PF_DEV void pf_tile(const uint32_t * __restrict__ wq, const void * __restrict__ 
                     const float d1 = __half2float(__ushort_as_half((unsigned short) wcur.s[mt][1][j]));
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
-                        if (nt < ntact) {
+                        if (PF_COND(nt < ntact)) {
                             acc[mt][nt][0] += d0 * tmp[mt][nt][0]; acc[mt][nt][1] += d0 * tmp[mt][nt][1];
                             acc[mt][nt][2] += d1 * tmp[mt][nt][2]; acc[mt][nt][3] += d1 * tmp[mt][nt][3];
                         }
@@ -202,7 +212,7 @@ PF_DEV void pf_tile(const uint32_t * __restrict__ wq, const void * __restrict__ 
                     const int sb = 2 * h + (q >> 1);
                     uint32_t s2[2];
 #pragma unroll
-                    for (int rh = 0; rh < 2; ++rh) s2[rh] = pf_ue4m3_h2((wcur.s[mt][rh][0] >> (8 * sb)) & 0xFF);
+                    for (int rh = 0; rh < 2; ++rh) s2[rh] = lut[(wcur.s[mt][rh][0] >> (8 * sb)) & 0xFF];   // == pf_ue4m3_h2 (table built with it)
                     uint32_t l01, l23, h01, h23, m01, m23, n01, n23;
                     pf_nv4_to_h2(wcur.w[mt][0][h], s2[0], l01, l23, h01, h23);   // row r
                     pf_nv4_to_h2(wcur.w[mt][1][h], s2[1], m01, m23, n01, n23);   // row r+8
@@ -214,7 +224,7 @@ PF_DEV void pf_tile(const uint32_t * __restrict__ wq, const void * __restrict__ 
                     const int unit = 4 * h + lohi + 2 * (q >> 1);
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
-                        if (nt < ntact) {
+                        if (PF_COND(nt < ntact)) {
                             const int n = nt * 8 + r;
                             const uint2 bb = pf_lds64(tile + n * PF_BK + ((unit ^ pf_swz<FMT>(n)) << 3) + 4 * (q & 1));
 #pragma unroll
@@ -232,7 +242,7 @@ PF_DEV void pf_tile(const uint32_t * __restrict__ wq, const void * __restrict__ 
     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
-            if (nt < ntact) {
+            if (PF_COND(nt < ntact)) {
                 const int t0 = nt * 8 + 2 * q;
                 const int rowA = 16 * mt + r;
                 if (t0 < cnt)     { out(rowA, t0, acc[mt][nt][0]); out(rowA + 8, t0, acc[mt][nt][2]); }
@@ -252,7 +262,10 @@ struct PFSeg {
 struct PFDense { PFSeg seg[6]; int nseg; const __half * x; int xstride; int T; int K; };
 
 template <int FMT, int TB>
-__global__ void __launch_bounds__(128) pf_gemm_dense(const PFDense p) {
+#ifndef PF_MINB
+#define PF_MINB 1
+#endif
+__global__ void __launch_bounds__(128, PF_MINB) pf_gemm_dense(const PFDense p) {
     extern __shared__ __align__(16) unsigned char pf_smem_raw[];
     __half * smem = reinterpret_cast<__half *>(pf_smem_raw);
     int si = 0;
@@ -275,7 +288,9 @@ __global__ void __launch_bounds__(128) pf_gemm_dense(const PFDense p) {
     const void * wsc = FMT == PF_Q8 ? (const void *) ((const unsigned short *) sg.sc + G * nb * 32)
                                      : (const void *) ((const uint32_t *) sg.sc + G * nb * 32);
     const int rowbase = rb * 128 + warp * 32;
-    pf_tile<FMT, TB>(wq, wsc, nb, p.K, xrow, cnt, smem, [&](int rl, int t, float v) {
+    __shared__ uint32_t lut[256];
+    if (FMT == PF_NV4) { pf_fill_lut(lut); __syncthreads(); }
+    pf_tile<FMT, TB>(wq, wsc, nb, p.K, xrow, cnt, smem, lut, [&](int rl, int t, float v) {
         sg.out[(size_t) (tok0 + t) * sg.ostride + rowbase + rl] = v;
     });
 }
@@ -284,7 +299,7 @@ __global__ void __launch_bounds__(128) pf_gemm_dense(const PFDense p) {
 // tiles: expert tile_e[i], first sorted slot tile_p[i], count tile_c[i] (<= TB). rowmap[p] = activation row of sorted slot p
 // (null: identity). y[p][N].
 template <int FMT, int TB>
-__global__ void __launch_bounds__(128) pf_gemm_moe(const uint32_t * __restrict__ qs, const void * __restrict__ sc, int N, int K,
+__global__ void __launch_bounds__(128, PF_MINB) pf_gemm_moe(const uint32_t * __restrict__ qs, const void * __restrict__ sc, int N, int K,
                                                    const __half * __restrict__ x, int xstride, const int * __restrict__ rowmap,
                                                    float * __restrict__ y, const int * __restrict__ tile_e, const int * __restrict__ tile_p,
                                                    const int * __restrict__ tile_c, const int * __restrict__ ntiles) {
@@ -307,7 +322,9 @@ __global__ void __launch_bounds__(128) pf_gemm_moe(const uint32_t * __restrict__
     const void * wsc = FMT == PF_Q8 ? (const void *) ((const unsigned short *) sc + G * nb * 32)
                                      : (const void *) ((const uint32_t *) sc + G * nb * 32);
     const int rowbase = blockIdx.x * 128 + warp * 32;
-    pf_tile<FMT, TB>(wq, wsc, nb, K, xrow, cnt, smem, [&](int rl, int t, float v) {
+    __shared__ uint32_t lut[256];
+    if (FMT == PF_NV4) { pf_fill_lut(lut); __syncthreads(); }
+    pf_tile<FMT, TB>(wq, wsc, nb, K, xrow, cnt, smem, lut, [&](int rl, int t, float v) {
         y[(size_t) (p0 + t) * N + rowbase + rl] = v;
     });
 }

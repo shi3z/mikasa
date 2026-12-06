@@ -23,6 +23,13 @@ struct PFState {
 };
 
 static void init_pf(PFState & S, int PB) {
+    // dynamic shared memory above 48 KB needs the opt-in (TB = 128: 3 stages x 16 KB)
+    CHECK(cudaFuncSetAttribute(pf_gemm_moe<PF_NV4, 128>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+    CHECK(cudaFuncSetAttribute(pf_gemm_moe<PF_Q8, 128>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+    CHECK(cudaFuncSetAttribute(pf_gemm_moe<PF_NV4, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+    CHECK(cudaFuncSetAttribute(pf_gemm_moe<PF_Q8, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+    CHECK(cudaFuncSetAttribute(pf_gemm_dense<PF_NV4, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+    CHECK(cudaFuncSetAttribute(pf_gemm_dense<PF_Q8, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     S.PB = PB;
     const size_t T = PB;
     alloc_zero(&S.emb, T * E); alloc_zero(&S.cur, T * E); alloc_zero(&S.prelude_cur, T * E); alloc_zero(&S.bank_last, T * E);
@@ -238,7 +245,8 @@ static void forward_prefill(Engine & g, BatchState & X, PFState & S, int T, int 
                                                             S.tile_e, S.tile_p, S.tile_c, S.ntiles);
             }
         };
-        if (g_moe_tb == 64) moe_stage(std::integral_constant<int, 64>());
+        if (g_moe_tb == 128) moe_stage(std::integral_constant<int, 128>());
+        else if (g_moe_tb == 64) moe_stage(std::integral_constant<int, 64>());
         else if (g_moe_tb == 16) moe_stage(std::integral_constant<int, 16>());
         else moe_stage(std::integral_constant<int, 32>());
         pf_moe_sum<<<dim3((E + 255) / 256, B), 256, 0, s>>>(S.dn, P.dn_scale ? P.dn_scale : g.ones, S.ids, S.wts, S.invp, S.Hf + (size_t) 0, E);
